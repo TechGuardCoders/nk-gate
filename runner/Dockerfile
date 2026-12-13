@@ -96,7 +96,7 @@ COPY --chown=runner:runner job-done.sh /opt/ci/job-done.sh
 RUN chmod 0755 /opt/ci/start.sh /opt/ci/job-done.sh
 
 ENV PATH="/opt/ci-tools/bin:${PATH}"
-ENV DOCKER_HOST=tcp://dind:2376
+ENV DOCKER_HOST=tcp://docker:2376
 ENV DOCKER_TLS_VERIFY=1
 ENV DOCKER_CERT_PATH=/certs/client
 ENV EPHEMERAL=false

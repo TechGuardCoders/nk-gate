@@ -36,7 +36,7 @@ x-runner-env: &runner-env
   RUNNER_LABELS: ${RUNNER_LABELS:-self-hosted,linux,x64,ci-x64,ci-linux}
   EPHEMERAL: ${EPHEMERAL:-false}
   RUNNER_WORKDIR: /home/runner/_work
-  DOCKER_HOST: tcp://dind:2376
+  DOCKER_HOST: tcp://docker:2376
   DOCKER_TLS_VERIFY: "1"
   DOCKER_CERT_PATH: /certs/client
   RUNNER_TOOL_CACHE: /ci/cache/toolcache
@@ -61,7 +61,9 @@ services:
       - dind-certs:/certs
       - dind-data:/var/lib/docker
     networks:
-      - ci-net
+      ci-net:
+        aliases:
+          - docker
     healthcheck:
       test: ["CMD", "docker", "--host", "tcp://127.0.0.1:2376", "--tlsverify", "--tlscacert=/certs/client/ca.pem", "--tlscert=/certs/client/cert.pem", "--tlskey=/certs/client/key.pem", "info"]
       interval: 10s
