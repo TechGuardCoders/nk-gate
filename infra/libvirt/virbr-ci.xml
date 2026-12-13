@@ -20,9 +20,8 @@
     </nat>
   </forward>
   <bridge name='virbr-ci' stp='on' delay='0'/>
+  <dns enable='no'/>
 
   <!-- No DHCP range — runner VMs use static IP via cloud-init -->
-  <ip address='10.210.0.1' netmask='255.255.255.0'>
-    <!-- Empty DHCP range: no dynamic allocation -->
-  </ip>
+  <ip address='10.210.0.1' netmask='255.255.255.0'/>
 </network>
