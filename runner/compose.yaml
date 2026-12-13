@@ -11,11 +11,7 @@ name: nk-gate-runners
 
 x-runner-base: &runner-base
   image: nk-gate-runner:local
-  build:
-    context: .
-    dockerfile: Dockerfile
-    args:
-      RUNNER_VERSION: ${RUNNER_VERSION:-2.338.2}
+  pull_policy: never
   restart: unless-stopped
   depends_on:
     dind:
@@ -80,6 +76,12 @@ services:
 
   r1:
     <<: *runner-base
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNNER_VERSION: ${RUNNER_VERSION:-2.338.2}
+    pull_policy: build
     container_name: nk-gate-r1
     hostname: ${RUNNER_NAME_PREFIX:-runner01}-r1
     environment:
