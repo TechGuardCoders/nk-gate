@@ -19,9 +19,12 @@
 set -euo pipefail
 
 VM_NAME="runner01"
-VCPUS=6
-RAM_MB=12288
+VCPUS=4
+RAM_MB=6144
 DISK_GB=160
+CPU_SHARES=25
+CPU_QUOTA=250000
+BLKIO_WEIGHT=200
 VM_IP="10.210.0.10"
 VM_MAC="52:54:00:68:02:10"
 GATEWAY="10.210.0.1"
@@ -39,9 +42,12 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --name NAME              VM name (default: runner01)
-  --vcpus N                vCPU count (default: 6)
-  --ram-mb N               RAM in MiB (default: 12288)
+  --vcpus N                vCPU count (default: 4)
+  --ram-mb N               RAM in MiB (default: 6144)
   --disk-gb N              Disk size in GiB (default: 160)
+  --cpu-shares N           Libvirt CPU shares weight (default: 25, low priority vs host VMs)
+  --cpu-quota US           Libvirt global CPU quota per 100000us period (default: 250000 = 2.5 cores max)
+  --blkio-weight N         Libvirt disk I/O weight 100-1000 (default: 200)
   --ip ADDRESS             Static IPv4 address (default: 10.210.0.10)
   --mac ADDRESS            Static MAC address (default: 52:54:00:68:02:10)
   --gateway ADDRESS        NAT bridge gateway IP (default: 10.210.0.1)
@@ -60,6 +66,9 @@ while [[ $# -gt 0 ]]; do
         --vcpus)           VCPUS="$2"; shift 2 ;;
         --ram-mb)          RAM_MB="$2"; shift 2 ;;
         --disk-gb)         DISK_GB="$2"; shift 2 ;;
+        --cpu-shares)      CPU_SHARES="$2"; shift 2 ;;
+        --cpu-quota)       CPU_QUOTA="$2"; shift 2 ;;
+        --blkio-weight)    BLKIO_WEIGHT="$2"; shift 2 ;;
         --ip)              VM_IP="$2"; shift 2 ;;
         --mac)             VM_MAC="$2"; shift 2 ;;
         --gateway)         GATEWAY="$2"; shift 2 ;;
@@ -269,6 +278,10 @@ virt-install \
     --import \
     --noautoconsole \
     --autostart
+
+echo "[INFO] Applying hypervisor QoS caps (cpu_shares=${CPU_SHARES}, global_quota=${CPU_QUOTA}, blkio=${BLKIO_WEIGHT})..."
+virsh schedinfo "${VM_NAME}" --set "cpu_shares=${CPU_SHARES}" --set "global_period=100000" --set "global_quota=${CPU_QUOTA}" --live --config >/dev/null || true
+virsh blkiotune "${VM_NAME}" --weight "${BLKIO_WEIGHT}" --live --config >/dev/null 2>&1 || true
 
 echo "[INFO] Waiting for ${VM_NAME} (${VM_IP}) to accept SSH..."
 for _ in $(seq 1 60); do
