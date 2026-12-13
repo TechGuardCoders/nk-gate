@@ -38,7 +38,7 @@ x-runner-env: &runner-env
   RUNNER_WORKDIR: /home/runner/_work
   DOCKER_HOST: tcp://dind:2376
   DOCKER_TLS_VERIFY: "1"
-  DOCKER_CERT_DIR: /certs/client
+  DOCKER_CERT_PATH: /certs/client
   RUNNER_TOOL_CACHE: /ci/cache/toolcache
   AGENT_TOOLSDIRECTORY: /ci/cache/toolcache
   PIP_CACHE_DIR: /ci/cache/pip
