@@ -1,180 +1,205 @@
 #!/usr/bin/env bash
 # =============================================================================
-# provision-runner-vm.sh
+# infra/vm/provision-runner-vm.sh — NK-GATE Hardened KVM Runner VM Provisioner
 #
-# Provisions an Ubuntu 24.04 KVM guest for GitHub Actions self-hosted runners.
-# Uses cloud-init (via cloud-localds) for first-boot hardening and package
-# installation. The VM is attached to the virbr-ci libvirt network with a
-# static IP.
+# Provisions an Ubuntu 24.04 KVM guest attached ONLY to the isolated virbr-ci
+# NAT bridge (10.210.0.0/24) with static IP, public DNS, key-only SSH, guest
+# nftables (leaving Docker's rules untouched), auditd, Docker + Compose v2,
+# qemu-user-static, and qemu-guest-agent.
 #
 # Usage:
-#   ./provision-runner-vm.sh \
-#     --name ci-runner-01 \
+#   sudo ./provision-runner-vm.sh \
+#     --name runner01 \
 #     --vcpus 6 \
 #     --ram-mb 12288 \
 #     --disk-gb 160 \
 #     --ip 10.210.0.10 \
-#     --ssh-pubkey-file ~/.ssh/ci_runner.pub
+#     --ssh-pubkey-file ~/.ssh/id_ed25519.pub
 # =============================================================================
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Defaults
-# ---------------------------------------------------------------------------
-VM_NAME="ci-runner-01"
+VM_NAME="runner01"
 VCPUS=6
 RAM_MB=12288
 DISK_GB=160
 VM_IP="10.210.0.10"
-SSH_PUBKEY_FILE=""
-UBUNTU_CLOUD_IMAGE="noble-server-cloudimg-amd64.img"
-UBUNTU_CLOUD_URL="https://cloud-images.ubuntu.com/noble/current/${UBUNTU_CLOUD_IMAGE}"
-IMAGE_DIR="${HOME}/Images"
-STORAGE_POOL="default"
-BRIDGE_IF="virbr-ci"
+VM_MAC="52:54:00:68:02:10"
 GATEWAY="10.210.0.1"
 NETMASK="24"
-DNS_SERVERS="1.1.1.1,9.9.9.9"
+DNS_LIST="[1.1.1.1, 9.9.9.9]"
+NETWORK_NAME="virbr-ci"
+VM_DIR="/var/lib/libvirt/images"
+BASE_IMAGE=""
+UBUNTU_CLOUD_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+SSH_PUBKEY_FILE=""
 
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --name NAME            VM name (default: ci-runner-01)
-  --vcpus N              vCPU count (default: 6)
-  --ram-mb N             RAM in MB (default: 12288)
-  --disk-gb N            Disk size in GB (default: 160)
-  --ip ADDRESS           Static IP for VM (default: 10.210.0.10)
-  --ssh-pubkey-file FILE Path to SSH public key (REQUIRED)
-  --image-dir DIR        Directory for cloud image (default: ~/Images)
-  --storage-pool NAME    Libvirt storage pool (default: default)
-  -h, --help             Show this help
+  --name NAME              VM name (default: runner01)
+  --vcpus N                vCPU count (default: 6)
+  --ram-mb N               RAM in MiB (default: 12288)
+  --disk-gb N              Disk size in GiB (default: 160)
+  --ip ADDRESS             Static IPv4 address (default: 10.210.0.10)
+  --mac ADDRESS            Static MAC address (default: 52:54:00:68:02:10)
+  --gateway ADDRESS        NAT bridge gateway IP (default: 10.210.0.1)
+  --network NAME           Libvirt network name (default: virbr-ci)
+  --vm-dir DIR             Directory for VM disk & seed ISO (default: /var/lib/libvirt/images)
+  --base-image PATH        Existing Ubuntu 24.04 cloud image (downloaded if omitted)
+  --ssh-pubkey-file FILE   Path to authorized SSH public key(s) (REQUIRED)
+  -h, --help               Show this help
 EOF
     exit 0
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --name)           VM_NAME="$2"; shift 2 ;;
-        --vcpus)          VCPUS="$2"; shift 2 ;;
-        --ram-mb)         RAM_MB="$2"; shift 2 ;;
-        --disk-gb)        DISK_GB="$2"; shift 2 ;;
-        --ip)             VM_IP="$2"; shift 2 ;;
+        --name)            VM_NAME="$2"; shift 2 ;;
+        --vcpus)           VCPUS="$2"; shift 2 ;;
+        --ram-mb)          RAM_MB="$2"; shift 2 ;;
+        --disk-gb)         DISK_GB="$2"; shift 2 ;;
+        --ip)              VM_IP="$2"; shift 2 ;;
+        --mac)             VM_MAC="$2"; shift 2 ;;
+        --gateway)         GATEWAY="$2"; shift 2 ;;
+        --network)         NETWORK_NAME="$2"; shift 2 ;;
+        --vm-dir)          VM_DIR="$2"; shift 2 ;;
+        --base-image)      BASE_IMAGE="$2"; shift 2 ;;
         --ssh-pubkey-file) SSH_PUBKEY_FILE="$2"; shift 2 ;;
-        --image-dir)      IMAGE_DIR="$2"; shift 2 ;;
-        --storage-pool)   STORAGE_POOL="$2"; shift 2 ;;
-        -h|--help)        usage ;;
+        -h|--help)         usage ;;
         *) echo "ERROR: Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
-if [[ -z "${SSH_PUBKEY_FILE}" ]]; then
-    echo "ERROR: --ssh-pubkey-file is required" >&2
+[[ -n "${SSH_PUBKEY_FILE}" && -f "${SSH_PUBKEY_FILE}" ]] || {
+    echo "ERROR: --ssh-pubkey-file is required and must exist" >&2
+    exit 1
+}
+
+for cmd in virsh virt-install cloud-localds qemu-img; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "ERROR: Missing required tool: $cmd" >&2
+        exit 1
+    }
+done
+
+if virsh dominfo "${VM_NAME}" >/dev/null 2>&1; then
+    echo "ERROR: Libvirt domain '${VM_NAME}' already exists." >&2
     exit 1
 fi
 
-if [[ ! -f "${SSH_PUBKEY_FILE}" ]]; then
-    echo "ERROR: SSH public key file not found: ${SSH_PUBKEY_FILE}" >&2
+virsh net-info "${NETWORK_NAME}" >/dev/null 2>&1 || {
+    echo "ERROR: Libvirt network '${NETWORK_NAME}' is not defined. Define and start virbr-ci first." >&2
     exit 1
+}
+
+mkdir -p "${VM_DIR}" "${VM_DIR}/seed/${VM_NAME}"
+
+if [[ -z "${BASE_IMAGE}" ]]; then
+    BASE_IMAGE="${VM_DIR}/ubuntu-24.04-server-cloudimg-amd64.img"
+    if [[ ! -f "${BASE_IMAGE}" ]]; then
+        echo "[INFO] Downloading Ubuntu 24.04 cloud image to ${BASE_IMAGE}..."
+        curl -fSL -o "${BASE_IMAGE}" "${UBUNTU_CLOUD_URL}"
+    fi
 fi
 
-SSH_PUBKEY=$(cat "${SSH_PUBKEY_FILE}")
+[[ -f "${BASE_IMAGE}" ]] || {
+    echo "ERROR: Base image not found: ${BASE_IMAGE}" >&2
+    exit 1
+}
 
-# ---------------------------------------------------------------------------
-# Download Ubuntu 24.04 cloud image if not present
-# ---------------------------------------------------------------------------
-mkdir -p "${IMAGE_DIR}"
-IMAGE_PATH="${IMAGE_DIR}/${UBUNTU_CLOUD_IMAGE}"
-
-if [[ ! -f "${IMAGE_PATH}" ]]; then
-    echo "[INFO] Downloading Ubuntu 24.04 cloud image..."
-    curl -fSL -o "${IMAGE_PATH}" "${UBUNTU_CLOUD_URL}"
-fi
-
-# ---------------------------------------------------------------------------
-# Create VM disk (qcow2 overlay from cloud image)
-# ---------------------------------------------------------------------------
-DISK_PATH="${IMAGE_DIR}/${VM_NAME}.qcow2"
+DISK_PATH="${VM_DIR}/${VM_NAME}.qcow2"
+SEED_DIR="${VM_DIR}/seed/${VM_NAME}"
+SEED_ISO="${VM_DIR}/${VM_NAME}-seed.iso"
 
 if [[ -f "${DISK_PATH}" ]]; then
-    echo "[WARN] Disk ${DISK_PATH} already exists. Removing and recreating."
-    rm -f "${DISK_PATH}"
+    echo "ERROR: Disk ${DISK_PATH} already exists; refusing to overwrite." >&2
+    exit 1
 fi
 
-echo "[INFO] Creating disk image: ${DISK_PATH} (${DISK_GB}G)"
-qemu-img create -f qcow2 -b "${IMAGE_PATH}" -F qcow2 "${DISK_PATH}" "${DISK_GB}G"
+echo "[INFO] Cloning standalone thin qcow2 disk (${DISK_GB}G) -> ${DISK_PATH}"
+qemu-img convert -f qcow2 -O qcow2 "${BASE_IMAGE}" "${DISK_PATH}"
+qemu-img resize "${DISK_PATH}" "${DISK_GB}G"
 
-# ---------------------------------------------------------------------------
-# Generate cloud-init seed ISO
-# ---------------------------------------------------------------------------
-SEED_DIR=$(mktemp -d)
-trap 'rm -rf "${SEED_DIR}"' EXIT
+# Format authorized keys YAML list (supports 1 or more keys in SSH_PUBKEY_FILE)
+AUTH_KEYS_YAML=""
+while IFS= read -r keyline; do
+    [[ -z "${keyline}" || "${keyline}" == \#* ]] && continue
+    AUTH_KEYS_YAML+="      - ${keyline}"$'\n'
+done < "${SSH_PUBKEY_FILE}"
 
-USER_DATA="${SEED_DIR}/user-data"
-META_DATA="${SEED_DIR}/meta-data"
-SEED_ISO="${SEED_DIR}/seed.img"
+cat > "${SEED_DIR}/meta-data" <<EOF
+instance-id: ${VM_NAME}-$(date -u +%Y%m%d%H%M%S)
+local-hostname: ${VM_NAME}
+EOF
 
-cat > "${USER_DATA}" <<'USERDATA_EOF'
+cat > "${SEED_DIR}/network-config" <<EOF
+version: 2
+ethernets:
+  nic0:
+    match:
+      macaddress: "${VM_MAC}"
+    addresses:
+      - ${VM_IP}/${NETMASK}
+    routes:
+      - to: default
+        via: ${GATEWAY}
+    nameservers:
+      addresses: ${DNS_LIST}
+EOF
+
+cat > "${SEED_DIR}/user-data" <<EOF
 #cloud-config
-hostname: ci-runner
+hostname: ${VM_NAME}
 manage_etc_hosts: true
 
-# Create non-root admin user
 users:
   - name: ciadmin
     groups: [sudo, docker]
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
     ssh_authorized_keys:
-      - __SSH_PUBKEY__
-
-# SSH hardening
+${AUTH_KEYS_YAML}
 write_files:
-  - path: /etc/ssh/sshd_config.d/99-ci-hardening.conf
+  - path: /etc/ssh/sshd_config.d/99-nk-gate-hardening.conf
     permissions: '0600'
     content: |
       PermitRootLogin no
       PasswordAuthentication no
+      KbdInteractiveAuthentication no
       PubkeyAuthentication yes
-      ChallengeResponseAuthentication no
       X11Forwarding no
       MaxAuthTries 3
-      AllowTcpForwarding no
       ClientAliveInterval 300
       ClientAliveCountMax 2
 
-  # Guest-side nftables defense-in-depth: only allow SSH from hypervisor
+  - path: /etc/nftables.d/runner-fw.nft
+    permissions: '0644'
+    content: |
+      #!/usr/sbin/nft -f
+      # Own table only — never flush Docker's nftables/iptables rules.
+      table inet runner_fw
+      delete table inet runner_fw
+      table inet runner_fw {
+          chain input {
+              type filter hook input priority filter; policy drop;
+              iifname "lo" accept
+              ct state invalid drop
+              ct state established,related accept
+              ip saddr ${GATEWAY} tcp dport 22 accept
+              ip saddr ${GATEWAY} icmp type echo-request accept
+          }
+      }
+
   - path: /etc/nftables.conf
     permissions: '0644'
     content: |
       #!/usr/sbin/nft -f
-      flush ruleset
-      table inet filter {
-          chain input {
-              type filter hook input priority 0; policy drop;
-              iifname "lo" accept
-              ct state established,related accept
-              # SSH only from hypervisor bridge IP
-              ip saddr 10.210.0.1 tcp dport 22 accept
-              # Allow DNS outbound
-              ip daddr { 1.1.1.1, 9.9.9.9 } udp dport 53 accept
-              ip daddr { 1.1.1.1, 9.9.9.9 } tcp dport 53 accept
-              # Allow all outbound
-              oifname "eth0" ct state new accept
-          }
-          chain forward {
-              type filter hook forward priority 0; policy drop;
-          }
-          chain output {
-              type filter hook output priority 0; policy accept;
-          }
-      }
+      # Do NOT flush ruleset (Docker manages its own tables).
+      include "/etc/nftables.d/*.nft"
 
-  # Unattended upgrades configuration
   - path: /etc/apt/apt.conf.d/20auto-upgrades
     permissions: '0644'
     content: |
@@ -182,11 +207,9 @@ write_files:
       APT::Periodic::Unattended-Upgrade "1";
       APT::Periodic::AutocleanInterval "7";
 
-  # Kernel hardening sysctl
-  - path: /etc/sysctl.d/99-ci-hardening.conf
+  - path: /etc/sysctl.d/99-nk-gate-hardening.conf
     permissions: '0644'
     content: |
-      # Network hardening
       net.ipv4.conf.all.rp_filter = 1
       net.ipv4.conf.default.rp_filter = 1
       net.ipv4.icmp_echo_ignore_broadcasts = 1
@@ -195,8 +218,6 @@ write_files:
       net.ipv4.conf.all.send_redirects = 0
       net.ipv6.conf.all.accept_redirects = 0
       net.ipv4.tcp_syncookies = 1
-      net.ipv4.conf.all.log_martians = 1
-      # Kernel
       kernel.kptr_restrict = 2
       kernel.dmesg_restrict = 1
       kernel.unprivileged_bpf_disabled = 1
@@ -204,157 +225,58 @@ write_files:
       fs.protected_hardlinks = 1
       fs.protected_symlinks = 1
 
-# Network configuration (static)
-network:
-  version: 2
-  ethernets:
-    eth0:
-      addresses:
-        - __VM_IP__/__NETMASK__
-      routes:
-        - to: default
-          via: __GATEWAY__
-      nameservers:
-        addresses:
-          - 1.1.1.1
-          - 9.9.9.9
-
-# Package installation
 package_update: true
-package_upgrade: true
+package_upgrade: false
 packages:
   - docker.io
   - docker-compose-v2
   - qemu-user-static
+  - binfmt-support
   - nftables
   - auditd
   - unattended-upgrades
-  - apparmor-utils
+  - qemu-guest-agent
   - jq
   - curl
   - ca-certificates
   - gnupg
   - git
 
-# Runcmd: first-boot setup
 runcmd:
-  # Enable and start services
-  - systemctl enable docker
-  - systemctl start docker
-  - systemctl enable nftables
-  - systemctl start nftables
-  - systemctl enable auditd
-  - systemctl start auditd
-  - systemctl restart sshd
+  - mkdir -p /opt/nk-gate /ci/cache/toolcache /ci/cache/pip /ci/cache/npm /ci/cache/pnpm
+  - chown -R ciadmin:ciadmin /opt/nk-gate /ci
+  - sysctl --system || true
+  - systemctl enable --now qemu-guest-agent docker nftables auditd
+  - nft -c -f /etc/nftables.d/runner-fw.nft && nft -f /etc/nftables.d/runner-fw.nft
+  - sshd -t && systemctl reload ssh || systemctl restart ssh
+EOF
 
-  # Create CI directories
-  - mkdir -p /opt/ci-runner
-  - mkdir -p /ci/cache
-  - chown ciadmin:ciadmin /opt/ci-runner
-  - chown ciadmin:ciadmin /ci/cache
-  - chmod 0750 /opt/ci-runner
-  - chmod 0750 /ci/cache
+echo "[INFO] Building cloud-init seed ISO -> ${SEED_ISO}"
+cloud-localds --network-config="${SEED_DIR}/network-config" "${SEED_ISO}" "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data"
 
-  # Docker daemon hardening
-  - |
-    mkdir -p /etc/docker
-    cat > /etc/docker/daemon.json <<'EOF'
-    {
-      "no-new-privileges": true,
-      "userland-proxy": false,
-      "iptables": true,
-      "ipv6": false,
-      "log-driver": "json-file",
-      "log-opts": {
-        "max-size": "10m",
-        "max-file": "3"
-      },
-      "live-restore": true
-    }
-    EOF
-    systemctl restart docker
-
-  # Add ciadmin to docker group
-  - usermod -aG docker ciadmin
-
-  # Install gitleaks
-  - |
-    GITLEAKS_VERSION="8.24.0"
-    curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-      | tar -xz -C /usr/local/bin gitleaks
-    chmod 0755 /usr/local/bin/gitleaks
-
-  # Install shellcheck
-  - |
-    SHELLCHECK_VERSION="0.10.0"
-    curl -sSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-      | tar -xJ --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-    chmod 0755 /usr/local/bin/shellcheck
-
-  # Apply sysctl settings
-  - sysctl --system
-USERDATA_EOF
-
-# Substitute placeholders
-sed -i "s|__SSH_PUBKEY__|${SSH_PUBKEY}|g" "${USER_DATA}"
-sed -i "s|__VM_IP__|${VM_IP}|g" "${USER_DATA}"
-sed -i "s|__NETMASK__|${NETMASK}|g" "${USER_DATA}"
-sed -i "s|__GATEWAY__|${GATEWAY}|g" "${USER_DATA}"
-
-cat > "${META_DATA}" <<META_EOF
-instance-id: ${VM_NAME}-$(date +%s)
-local-hostname: ${VM_NAME}
-META_EOF
-
-# Generate seed ISO
-echo "[INFO] Generating cloud-init seed ISO..."
-cloud-localds "${SEED_ISO}" "${USER_DATA}" "${META_DATA}"
-
-# ---------------------------------------------------------------------------
-# Create and launch VM
-# ---------------------------------------------------------------------------
-echo "[INFO] Creating VM: ${VM_NAME}"
-echo "  vCPUs:  ${VCPUS}"
-echo "  RAM:    ${RAM_MB} MB"
-echo "  Disk:   ${DISK_GB} GB"
-echo "  IP:     ${VM_IP}/${NETMASK}"
-echo "  Bridge: ${BRIDGE_IF}"
-
-# Remove existing VM if present
-if virsh dominfo "${VM_NAME}" &>/dev/null; then
-    echo "[WARN] VM ${VM_NAME} already exists. Undefining..."
-    virsh destroy "${VM_NAME}" 2>/dev/null || true
-    virsh undefine "${VM_NAME}" --remove-all-storage 2>/dev/null || true
-fi
-
+echo "[INFO] Creating KVM guest '${VM_NAME}' (${VCPUS} vCPU, ${RAM_MB} MiB RAM, IP ${VM_IP} on ${NETWORK_NAME})..."
 virt-install \
     --name "${VM_NAME}" \
-    --vcpus "${VCPUS}" \
     --memory "${RAM_MB}" \
+    --vcpus "${VCPUS}" \
+    --cpu host-passthrough \
     --os-variant ubuntu24.04 \
-    --disk "path=${DISK_PATH},bus=virtio,format=qcow2" \
+    --disk "path=${DISK_PATH},format=qcow2,bus=virtio,discard=unmap" \
     --disk "path=${SEED_ISO},device=cdrom" \
-    --network "bridge=${BRIDGE_IF},model=virtio" \
+    --network "network=${NETWORK_NAME},model=virtio,mac=${VM_MAC}" \
     --graphics none \
     --console pty,target_type=serial \
     --import \
     --noautoconsole \
-    --quiet
+    --autostart
 
-echo ""
-echo "=============================================="
-echo " VM '${VM_NAME}' provisioned successfully."
-echo "=============================================="
-echo ""
-echo " Wait ~2-3 minutes for cloud-init to complete."
-echo " SSH access:  ssh ciadmin@${VM_IP}"
-echo ""
-echo " Next steps:"
-echo "   1. SSH into the VM and verify isolation:"
-echo "      scripts/verify-isolation.sh"
-echo "   2. Configure GitHub runner registration:"
-echo "      cd /opt/ci-runner && cp .env.example .env"
-echo "      # Edit .env with your GitHub PAT or App credentials"
-echo "   3. Start the runner stack:"
-echo "      docker compose up -d"
-echo ""
+echo "[INFO] Waiting for ${VM_NAME} (${VM_IP}) to accept SSH..."
+for i in $(seq 1 60); do
+    if timeout 3 bash -c "echo >/dev/tcp/${VM_IP}/22" 2>/dev/null; then
+        echo "[OK] ${VM_NAME} is reachable at ${VM_IP}:22 (cloud-init may still be installing packages)."
+        exit 0
+    fi
+    sleep 3
+done
+
+echo "[WARN] ${VM_NAME} started, but SSH at ${VM_IP}:22 not open yet. Check: virsh console ${VM_NAME}"
