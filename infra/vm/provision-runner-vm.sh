@@ -271,7 +271,7 @@ virt-install \
     --autostart
 
 echo "[INFO] Waiting for ${VM_NAME} (${VM_IP}) to accept SSH..."
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
     if timeout 3 bash -c "echo >/dev/tcp/${VM_IP}/22" 2>/dev/null; then
         echo "[OK] ${VM_NAME} is reachable at ${VM_IP}:22 (cloud-init may still be installing packages)."
         exit 0

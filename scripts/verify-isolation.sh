@@ -148,7 +148,6 @@ else
         # 5c: Runner container only sees DinD containers (not host containers)
         # List containers visible from inside the runner
         DIND_VISIBLE=$(docker exec "${RUNNER_CONTAINER}" docker ps --format '{{.Names}}' 2>/dev/null || echo "")
-        HOST_VISIBLE=$(docker ps --format '{{.Names}}' 2>/dev/null || echo "")
 
         # The runner should NOT see ci-runner-r1/r2/r3 or ci-dind by name
         # (those are host-level compose containers, not DinD containers)
