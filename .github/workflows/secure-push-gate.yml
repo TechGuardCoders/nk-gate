@@ -1,0 +1,476 @@
+# =============================================================================
+# secure-push-gate.yml — Reusable Defense-in-Depth Push Gate
+# =============================================================================
+# Any repository can call this workflow on push / pull_request to enforce
+# secret scanning, language gates, IaC validation, and Docker smoke tests.
+#
+# Usage:
+#   jobs:
+#     gate:
+#       uses: TechGuardCoders/nk-gate/.github/workflows/secure-push-gate.yml@main
+#       with:
+#         enable_python: "true"
+#         python_dir: "backend"
+# =============================================================================
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "JSON array of runner labels"
+        type: string
+        required: false
+        default: '["self-hosted","linux","ci-x64"]'
+      enable_python:
+        description: "Enable Python linting, security, and test gates"
+        type: boolean
+        required: false
+        default: false
+      python_dir:
+        description: "Working directory for Python project (repo root if empty)"
+        type: string
+        required: false
+        default: ""
+      python_version:
+        description: "Python version to set up"
+        type: string
+        required: false
+        default: "3.12"
+      enable_node:
+        description: "Enable Node.js lint, type-check, build, and audit gates"
+        type: boolean
+        required: false
+        default: false
+      node_dir:
+        description: "Working directory for Node.js project (repo root if empty)"
+        type: string
+        required: false
+        default: ""
+      node_version:
+        description: "Node.js version to set up"
+        type: string
+        required: false
+        default: "22"
+      enable_shell_iac:
+        description: "Enable shell script, Compose, and workflow security checks"
+        type: boolean
+        required: false
+        default: true
+      enable_docker_smoke:
+        description: "Enable Dockerfile build smoke test"
+        type: boolean
+        required: false
+        default: false
+      dockerfile_path:
+        description: "Path to Dockerfile for smoke test"
+        type: string
+        required: false
+        default: "Dockerfile"
+      health_url:
+        description: "Optional health-check URL to verify after container start"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_CACHE_DIR: "1"
+  NODE_OPTIONS: "--max-old-space-size=4096"
+  CI: "true"
+
+# ── Pinned action SHAs (verified 2025-07) ──────────────────────────────────
+# actions/checkout@v4.2.2
+# actions/setup-python@v5.6.0
+# actions/setup-node@v4.4.0
+
+jobs:
+# ============================================================================
+# JOB: secrets-scan
+# ============================================================================
+  secrets-scan:
+    name: 🔐 Secrets Scan (gitleaks)
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history for diff)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          GITLEAKS_VERSION="8.24.3"
+          curl -sSfL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      - name: Run gitleaks (full repo scan)
+        run: |
+          EXTRA_ARGS=""
+          if [ -f ".gitleaks.toml" ]; then
+            EXTRA_ARGS="--config .gitleaks.toml"
+          fi
+          gitleaks detect \
+            --source . \
+            --no-banner \
+            --redact \
+            --exit-code 1 \
+            --verbose \
+            ${EXTRA_ARGS}
+
+      - name: Run gitleaks (PR diff only)
+        if: github.event_name == 'pull_request'
+        run: |
+          EXTRA_ARGS=""
+          if [ -f ".gitleaks.toml" ]; then
+            EXTRA_ARGS="--config .gitleaks.toml"
+          fi
+          gitleaks detect \
+            --source . \
+            --no-banner \
+            --redact \
+            --exit-code 1 \
+            --verbose \
+            ${EXTRA_ARGS}
+
+# ============================================================================
+# JOB: python-gate
+# ============================================================================
+  python-gate:
+    name: 🐍 Python Gate
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 20
+    needs: secrets-scan
+    if: inputs.enable_python
+    defaults:
+      run:
+        working-directory: ${{ inputs.python_dir || '.' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ inputs.python_version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0
+        with:
+          python-version: ${{ inputs.python_version }}
+          cache: pip
+          cache-dependency-path: "${{ inputs.python_dir || '.' }}/requirements*.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          if [ -f requirements-dev.txt ]; then
+            pip install -r requirements-dev.txt
+          fi
+          # Always-available security tools
+          pip install ruff bandit pip-audit pytest pytest-xdist
+
+      - name: Ruff lint
+        run: |
+          echo "▸ ruff check (lint)"
+          ruff check . --output-format=github || true
+          ruff check . --output-format=github
+          echo "▸ ruff format check"
+          ruff format --check .
+
+      - name: Bandit security scan
+        run: |
+          echo "▸ bandit -r (medium/high severity only)"
+          bandit -r . \
+            --severity-level medium \
+            --confidence-level medium \
+            --format txt \
+            --exit-zero \
+            -x ./tests,./venv,./.venv,./node_modules
+          # Re-run strict: fail on medium+
+          bandit -r . \
+            --severity-level medium \
+            --confidence-level medium \
+            --format json \
+            --exit-zero \
+            -x ./tests,./venv,./.venv,./node_modules \
+            -o bandit-report.json
+          python3 - <<'EOF'
+          import json, sys
+          with open('bandit-report.json') as f:
+              data = json.load(f)
+          results = data.get('results', [])
+          if results:
+              print(f'Bandit found {len(results)} issue(s):')
+              for r in results:
+                  print(f"  {r['filename']}:{r['line_number']} [{r['issue_severity']}] {r['issue_text']}")
+              sys.exit(1)
+          print('No medium/high severity issues found')
+          EOF
+
+      - name: pip-audit (dependency CVEs)
+        run: |
+          echo "▸ pip-audit (non-blocking)"
+          pip-audit --strict || echo "⚠️  pip-audit found vulnerabilities (non-blocking)"
+
+      - name: pytest
+        run: |
+          echo "▸ pytest"
+          if python -c "import xdist" 2>/dev/null; then
+            pytest -n auto --tb=short -q
+          else
+            pytest --tb=short -q
+          fi
+
+# ============================================================================
+# JOB: node-gate
+# ============================================================================
+  node-gate:
+    name: 🟢 Node.js Gate
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 20
+    needs: secrets-scan
+    if: inputs.enable_node
+    defaults:
+      run:
+        working-directory: ${{ inputs.node_dir || '.' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js ${{ inputs.node_version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+          cache-dependency-path: "${{ inputs.node_dir || '.' }}/package-lock.json"
+
+      - name: Install dependencies (no scripts)
+        run: npm ci --no-audit --no-fund --ignore-scripts
+
+      - name: Lint (if script exists)
+        run: |
+          if npm run | grep -q "lint"; then
+            echo "▸ npm run lint"
+            npm run lint
+          else
+            echo "⚠️  No 'lint' script found — skipping"
+          fi
+
+      - name: TypeScript type-check
+        run: |
+          if [ -f tsconfig.json ]; then
+            echo "▸ npx tsc --noEmit"
+            npx tsc --noEmit
+          else
+            echo "⚠️  No tsconfig.json — skipping type-check"
+          fi
+
+      - name: Build
+        run: |
+          if npm run | grep -q "build"; then
+            echo "▸ npm run build"
+            npm run build
+          else
+            echo "⚠️  No 'build' script found — skipping"
+          fi
+
+      - name: npm audit (high severity)
+        run: |
+          echo "▸ npm audit --audit-level=high"
+          npm audit --audit-level=high
+
+# ============================================================================
+# JOB: shell-and-iac-gate
+# ============================================================================
+  shell-and-iac-gate:
+    name: 🛡️ Shell & IaC Gate
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    needs: secrets-scan
+    if: inputs.enable_shell_iac
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          SHELLCHECK_VERSION="0.10.0"
+          curl -sSfL \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            | tar -xJ --strip-components=1 -C /usr/local/bin \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          shellcheck --version
+
+      - name: Shell script syntax & lint
+        run: |
+          FOUND=0
+          while IFS= read -r -d '' script; do
+            FOUND=1
+            echo "▸ bash -n ${script}"
+            bash -n "${script}"
+            echo "▸ shellcheck ${script}"
+            shellcheck -S warning --format=gcc "${script}"
+          done < <(find . -name '*.sh' -not -path './.git/*' -not -path './node_modules/*' -print0)
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ℹ️  No shell scripts found — skipping"
+          fi
+
+      - name: Docker Compose validation
+        run: |
+          FOUND=0
+          while IFS= read -r -d '' compose_file; do
+            FOUND=1
+            echo "▸ docker compose config -q (${compose_file})"
+            docker compose -f "${compose_file}" config -q
+          done < <(find . \( -name 'docker-compose*.yml' -o -name 'docker-compose*.yaml' -o -name 'compose*.yml' -o -name 'compose*.yaml' \) -not -path './.git/*' -print0)
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ℹ️  No compose files found — skipping"
+          fi
+
+      - name: Workflow security audit (unpinned actions, broad permissions)
+        run: |
+          echo "▸ Auditing .github/workflows/*.yml"
+          VIOLATIONS=0
+
+          for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -f "$wf" ] || continue
+            echo "  ▸ Checking ${wf}"
+
+            # Check for missing permissions block
+            if ! grep -q "^permissions:" "$wf"; then
+              echo "    ❌ MISSING permissions: block in ${wf}"
+              VIOLATIONS=$((VIOLATIONS + 1))
+            fi
+
+            # Check for write-all permissions
+            if grep -qi "write-all\|permissions: write-all" "$wf"; then
+              echo "    ❌ OVERLY BROAD permissions (write-all) in ${wf}"
+              VIOLATIONS=$((VIOLATIONS + 1))
+            fi
+
+            # Check for unpinned third-party uses: (not actions/ or pinned to SHA)
+            while IFS= read -r line_info; do
+              lineno="${line_info%%:*}"
+              content="${line_info#*:}"
+              # Extract the uses value
+              uses_val=$(echo "$content" | sed -n 's/.*uses:[[:space:]]*//p' | tr -d '"' | tr -d "'")
+              [ -z "$uses_val" ] && continue
+              # Skip official GitHub actions (actions/*, github/*)
+              case "$uses_val" in
+                actions/*|github/*|./local*|./*) continue ;;
+              esac
+              # Check if pinned to 40-char SHA
+              if echo "$uses_val" | grep -qE '@[0-9a-f]{40}$'; then
+                continue
+              fi
+              echo "    ❌ UNPINNED third-party action in ${wf}:${lineno} → ${uses_val}"
+              VIOLATIONS=$((VIOLATIONS + 1))
+            done < <(grep -n "uses:" "$wf")
+          done
+
+          if [ "$VIOLATIONS" -gt 0 ]; then
+            echo ""
+            echo "❌ Found ${VIOLATIONS} workflow security violation(s)"
+            exit 1
+          fi
+          echo "✅ All workflow files pass security checks"
+
+      - name: Python workflow security audit
+        run: |
+          if [ -f "scripts/check-workflow-security.py" ]; then
+            echo "▸ Running check-workflow-security.py"
+            python3 scripts/check-workflow-security.py
+          else
+            echo "ℹ️  scripts/check-workflow-security.py not found — skipping"
+          fi
+
+# ============================================================================
+# JOB: docker-smoke
+# ============================================================================
+  docker-smoke:
+    name: 🐳 Docker Smoke Test
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    needs: secrets-scan
+    if: inputs.enable_docker_smoke
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.0
+
+      - name: Build Dockerfile (isolated)
+        run: |
+          echo "▸ Building ${{ inputs.dockerfile_path }}"
+          docker buildx build \
+            --file "${{ inputs.dockerfile_path }}" \
+            --tag smoke-test:latest \
+            --load \
+            --progress=plain \
+            .
+
+      - name: Container startup & health check
+        run: |
+          echo "▸ Starting container"
+          CONTAINER_ID=$(docker run -d \
+            --name smoke-test \
+            -p 8080:8080 \
+            smoke-test:latest)
+
+          echo "Container ID: ${CONTAINER_ID}"
+
+          # Wait for container to be healthy or timeout
+          MAX_WAIT=60
+          WAITED=0
+          while [ $WAITED -lt $MAX_WAIT ]; do
+            STATUS=$(docker inspect --format='{{.State.Status}}' smoke-test 2>/dev/null || echo "unknown")
+            if [ "$STATUS" = "running" ]; then
+              echo "✅ Container is running after ${WAITED}s"
+              break
+            elif [ "$STATUS" = "exited" ]; then
+              echo "❌ Container exited unexpectedly"
+              docker logs smoke-test
+              exit 1
+            fi
+            sleep 2
+            WAITED=$((WAITED + 2))
+          done
+
+          if [ "$WAITED" -ge "$MAX_WAIT" ]; then
+            echo "❌ Container did not start within ${MAX_WAIT}s"
+            docker logs smoke-test
+            exit 1
+          fi
+
+          # Optional health URL check
+          if [ -n "${{ inputs.health_url }}" ]; then
+            echo "▸ Checking health endpoint: ${{ inputs.health_url }}"
+            sleep 5
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 10 \
+              "http://localhost:8080${{ inputs.health_url }}" || echo "000")
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 400 ]; then
+              echo "✅ Health check passed (HTTP ${HTTP_CODE})"
+            else
+              echo "❌ Health check failed (HTTP ${HTTP_CODE})"
+              docker logs smoke-test
+              exit 1
+            fi
+          fi
+
+          # Cleanup
+          docker stop smoke-test
+          docker rm smoke-test

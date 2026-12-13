@@ -1,0 +1,139 @@
+# =============================================================================
+# runner/compose.yaml — NK-GATE Hardened Self-Hosted Runner Stack
+#
+# - Dedicated Docker-in-Docker sidecar with TLS (NO host /var/run/docker.sock!)
+# - 3 non-root runner workers (r1..r3) with cap_drop: ALL & no-new-privileges
+# - Shared warm cache volume (/ci/cache: toolcache, pip, npm, pnpm)
+# - Post-job cleanup via native ACTIONS_RUNNER_HOOK_JOB_COMPLETED
+# =============================================================================
+
+name: nk-gate-runners
+
+x-runner-base: &runner-base
+  image: nk-gate-runner:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      RUNNER_VERSION: ${RUNNER_VERSION:-2.338.2}
+  restart: unless-stopped
+  depends_on:
+    dind:
+      condition: service_healthy
+  networks:
+    - ci-net
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  deploy:
+    resources:
+      limits:
+        memory: 3g
+        cpus: "2.0"
+
+x-runner-env: &runner-env
+  RUNNER_URL: ${RUNNER_URL}
+  RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+  RUNNER_TOKEN_FILE: /ci/secrets/token
+  RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+  RUNNER_LABELS: ${RUNNER_LABELS:-self-hosted,linux,x64,ci-x64,ci-linux}
+  EPHEMERAL: ${EPHEMERAL:-false}
+  RUNNER_WORKDIR: /home/runner/_work
+  DOCKER_HOST: tcp://dind:2376
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_DIR: /certs/client
+  RUNNER_TOOL_CACHE: /ci/cache/toolcache
+  AGENT_TOOLSDIRECTORY: /ci/cache/toolcache
+  PIP_CACHE_DIR: /ci/cache/pip
+  npm_config_cache: /ci/cache/npm
+  PNPM_STORE_DIR: /ci/cache/pnpm
+  ACTIONS_RUNNER_HOOK_JOB_COMPLETED: /opt/ci/job-done.sh
+
+services:
+  # Isolated Docker-in-Docker daemon with mutual TLS.
+  # Runs privileged ONLY inside the hypervisor-isolated KVM VM so the runner
+  # containers stay completely unprivileged and never see the VM's Docker socket.
+  dind:
+    image: docker:27-dind
+    container_name: nk-gate-dind
+    privileged: true
+    restart: unless-stopped
+    environment:
+      DOCKER_TLS_CERTDIR: "/certs"
+    volumes:
+      - dind-certs:/certs
+      - dind-data:/var/lib/docker
+    networks:
+      - ci-net
+    healthcheck:
+      test: ["CMD", "docker", "--host", "tcp://127.0.0.1:2376", "--tlsverify", "--tlscacert=/certs/client/ca.pem", "--tlscert=/certs/client/cert.pem", "--tlskey=/certs/client/key.pem", "info"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 3g
+          cpus: "3.0"
+
+  r1:
+    <<: *runner-base
+    container_name: nk-gate-r1
+    hostname: ${RUNNER_NAME_PREFIX:-runner01}-r1
+    environment:
+      <<: *runner-env
+      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-runner01}-r1
+    volumes:
+      - dind-certs:/certs:ro
+      - ci-cache:/ci/cache
+      - ./secrets:/ci/secrets:ro
+      - runner1-config:/home/runner/.runner-state
+      - runner1-work:/home/runner/_work
+
+  r2:
+    <<: *runner-base
+    container_name: nk-gate-r2
+    hostname: ${RUNNER_NAME_PREFIX:-runner01}-r2
+    environment:
+      <<: *runner-env
+      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-runner01}-r2
+    volumes:
+      - dind-certs:/certs:ro
+      - ci-cache:/ci/cache
+      - ./secrets:/ci/secrets:ro
+      - runner2-config:/home/runner/.runner-state
+      - runner2-work:/home/runner/_work
+
+  r3:
+    <<: *runner-base
+    container_name: nk-gate-r3
+    hostname: ${RUNNER_NAME_PREFIX:-runner01}-r3
+    environment:
+      <<: *runner-env
+      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-runner01}-r3
+    volumes:
+      - dind-certs:/certs:ro
+      - ci-cache:/ci/cache
+      - ./secrets:/ci/secrets:ro
+      - runner3-config:/home/runner/.runner-state
+      - runner3-work:/home/runner/_work
+
+networks:
+  ci-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  dind-certs:
+  dind-data:
+  ci-cache:
+  runner1-config:
+  runner1-work:
+  runner2-config:
+  runner2-work:
+  runner3-config:
+  runner3-work:

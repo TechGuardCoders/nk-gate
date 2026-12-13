@@ -1,0 +1,82 @@
+#!/usr/sbin/nft -f
+# =============================================================================
+# ci-egress-isolation.nft — NK-GATE Hypervisor Isolation Ruleset
+#
+# Hypervisor-side nftables table that isolates CI runner VMs on virbr-ci.
+# - Runner VMs may ONLY reach the public internet via $UPLINK_IF.
+# - All RFC1918 / CGNAT / link-local / cloud metadata / IPv6 ULA destinations
+#   are hard-dropped in the hypervisor kernel (immune to root inside the VM).
+# - Runner VMs cannot reach ANY port on the hypervisor host itself.
+#
+# Uses its OWN table (inet tg_ci_fw) and NEVER flushes the host ruleset,
+# so Docker, libvirt, and existing host firewalls remain intact.
+#
+# Syntax check: sudo nft -c -f /etc/nftables.d/tg-ci-fw.nft
+# Load live:    sudo nft -f /etc/nftables.d/tg-ci-fw.nft
+# =============================================================================
+
+define UPLINK_IF = "eth0"
+define CI_BR     = "virbr-ci"
+
+table inet tg_ci_fw
+delete table inet tg_ci_fw
+
+table inet tg_ci_fw {
+
+    set private4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.168.0.0/16
+        }
+    }
+
+    set private6 {
+        type ipv6_addr
+        flags interval
+        elements = {
+            ::1/128,
+            fc00::/7,
+            fe80::/10
+        }
+    }
+
+    # Policy MUST stay accept so non-CI bridges/Docker/WireGuard on the host
+    # are untouched. All rules below explicitly scope to $CI_BR.
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+
+        # Return traffic for established sessions (e.g. internet replies)
+        iifname $CI_BR ct state invalid drop
+        oifname $CI_BR ct state established,related accept
+        iifname $CI_BR ct state established,related accept
+
+        # Block any inbound new connections from LAN/other nets into CI bridge
+        oifname $CI_BR ct state new drop
+
+        # Block CI VMs from forwarding to any interface other than $UPLINK_IF
+        # (blocks WireGuard, other VM/container bridges, etc.)
+        iifname $CI_BR oifname != $UPLINK_IF drop
+
+        # Hard-drop all RFC1918, CGNAT, link-local, cloud metadata, IPv6 ULA
+        iifname $CI_BR ip daddr @private4 drop
+        iifname $CI_BR ip6 daddr @private6 drop
+
+        # Allow internet-only egress via $UPLINK_IF
+        iifname $CI_BR oifname $UPLINK_IF accept
+    }
+
+    # Runner VMs use static IP + public DNS (1.1.1.1 / 9.9.9.9) and have
+    # zero reason to initiate any connection to the hypervisor itself.
+    chain input {
+        type filter hook input priority filter; policy accept;
+
+        iifname $CI_BR ct state established,related accept
+        iifname $CI_BR drop
+    }
+}

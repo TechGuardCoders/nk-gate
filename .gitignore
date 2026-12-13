@@ -1,0 +1,11 @@
+.env
+runner/.env
+runner/secrets/*
+!runner/secrets/.gitkeep
+*.qcow2
+*.iso
+*.pem
+*.key
+__pycache__/
+*.pyc
+.DS_Store

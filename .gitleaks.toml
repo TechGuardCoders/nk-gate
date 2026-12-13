@@ -1,0 +1,221 @@
+# =============================================================================
+# .gitleaks.toml — Strict Secret Detection Configuration
+# =============================================================================
+# Catches: AWS, Azure, GitHub, OpenAI, Stripe, WireGuard, PEM/SSH keys,
+#          generic high-entropy tokens, database URLs, and API keys.
+# =============================================================================
+
+title = "CI Security — Secret Detection Rules"
+
+[extend]
+# Start from gitleaks' built-in ruleset as a base
+useDefault = true
+
+# ── Custom Rules ────────────────────────────────────────────────────────────
+
+[[rules]]
+id = "aws-access-key"
+description = "AWS Access Key ID"
+regex = '''\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b'''
+keywords = ["AKIA", "ABIA", "ACCA", "ASIA"]
+
+[[rules]]
+id = "aws-secret-key"
+description = "AWS Secret Access Key (40-char base64)"
+regex = '''(?i)aws(.{0,20})?(secret|key)(.{0,5})[:=]\s*['"]?([A-Za-z0-9/+=]{40})['"]?'''
+keywords = ["aws", "secret", "key"]
+
+[[rules]]
+id = "azure-storage-key"
+description = "Azure Storage Account Key"
+regex = '''(?i)azure(.{0,20})?(storage|account)(.{0,5})?(key|credential)s?(.{0,5})[:=]\s*['"]?([A-Za-z0-9/+=]{65,88}==?)['"]?'''
+keywords = ["azure", "storage", "key"]
+
+[[rules]]
+id = "azure-ad-client-secret"
+description = "Azure AD Client Secret"
+regex = '''(?i)azure(.{0,20})?(ad|active.directory)(.{0,20})?(client(.{0,5})?)?secret(.{0,5})[:=]\s*['"]?([A-Za-z0-9._~\-]{30,})['"]?'''
+keywords = ["azure", "secret"]
+
+[[rules]]
+id = "github-pat"
+description = "GitHub Personal Access Token"
+regex = '''\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}\b'''
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+[[rules]]
+id = "github-fine-grained-pat"
+description = "GitHub Fine-Grained Personal Access Token"
+regex = '''\bgithub_pat_[A-Za-z0-9_]{22,255}#[A-Za-z0-9_]{22,255}\b'''
+keywords = ["github_pat_"]
+
+[[rules]]
+id = "github-oauth"
+description = "GitHub OAuth Access Token"
+regex = '''\bgho_[A-Za-z0-9_]{36,}\b'''
+keywords = ["gho_"]
+
+[[rules]]
+id = "github-app-token"
+description = "GitHub App Installation Token"
+regex = '''\b(ghs|ghu)_[A-Za-z0-9_]{36,}\b'''
+keywords = ["ghs_", "ghu_"]
+
+[[rules]]
+id = "openai-api-key"
+description = "OpenAI API Key"
+regex = '''\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20,}\b'''
+keywords = ["sk-", "T3BlbkFJ"]
+
+[[rules]]
+id = "openai-project-key"
+description = "OpenAI Project API Key (new format)"
+regex = '''\bsk-proj-[A-Za-z0-9_-]{40,}\b'''
+keywords = ["sk-proj-"]
+
+[[rules]]
+id = "stripe-secret-key"
+description = "Stripe Secret Key"
+regex = '''\b(sk|rk)_(live|test)_[A-Za-z0-9]{24,}\b'''
+keywords = ["sk_live_", "sk_test_", "rk_live_", "rk_test_"]
+
+[[rules]]
+id = "stripe-restricted-key"
+description = "Stripe Restricted Key"
+regex = '''\brk_(live|test)_[A-Za-z0-9]{24,}\b'''
+keywords = ["rk_live_", "rk_test_"]
+
+[[rules]]
+id = "wireguard-private-key"
+description = "WireGuard Private Key (base64 44-char)"
+regex = '''(?i)wireguard(.{0,20})?(private(.{0,5})?)?key(.{0,5})[:=]\s*['"]?([A-Za-z0-9+/]{44}={0,2})['"]?'''
+keywords = ["wireguard", "private", "key"]
+
+[[rules]]
+id = "private-key-pem"
+description = "PEM Private Key Block"
+regex = '''-----BEGIN\s*((RSA|DSA|EC|OPENSSH|PGP)?\s*PRIVATE\s+KEY)-----'''
+keywords = ["BEGIN RSA PRIVATE KEY", "BEGIN PRIVATE KEY", "BEGIN OPENSSH PRIVATE KEY", "BEGIN DSA PRIVATE KEY", "BEGIN EC PRIVATE KEY"]
+
+[[rules]]
+id = "ssh-private-key"
+description = "SSH Private Key File Content"
+regex = '''-----BEGIN\sOPENSSH\sPRIVATE\sKEY-----'''
+keywords = ["BEGIN OPENSSH PRIVATE KEY"]
+
+[[rules]]
+id = "generic-high-entropy-token"
+description = "Generic high-entropy string that looks like a secret"
+regex = '''(?i)(secret|token|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key)\s*[=:]\s*['"]?([A-Za-z0-9+/_\-\.]{32,})['"]?'''
+keywords = ["secret", "token", "password", "api_key", "access_key", "private_key", "credential"]
+[rules.allowlist]
+description = "Allow common false-positive patterns"
+regexes = [
+  '''(?i)(example|sample|placeholder|dummy|test|fake|changeme|your[_-]|xxx+|todo|fixme|note|lorem)''',
+  '''\$\{[A-Z_]+\}''',
+  '''<[A-Z_]+>''',
+  '''^\s*#''',
+]
+
+[[rules]]
+id = "database-url-with-password"
+description = "Database connection string with embedded password"
+regex = '''(?i)(postgres(ql)?|mysql|mongodb(\+srv)?|mssql|redis|amqp|mssql)://[^:]+:([^@]+)@[^\s'"]+'''
+keywords = ["postgres://", "mysql://", "mongodb://", "mongodb+srv://", "redis://", "amqp://"]
+
+[[rules]]
+id = "hashicorp-vault-token"
+description = "HashiCorp Vault Token"
+regex = '''\b(hvs|bv)_[A-Za-z0-9]{24,}\b'''
+keywords = ["hvs_", "bv_"]
+
+[[rules]]
+id = "npm-token"
+description = "npm Auth Token"
+regex = '''\bnpm_[A-Za-z0-9]{36,}\b'''
+keywords = ["npm_"]
+
+[[rules]]
+id = "slack-token"
+description = "Slack Token (bot/user/app)"
+regex = '''\b(xox[bpoas]-)?[A-Za-z0-9-]{10,}-[A-Za-z0-9-]{10,}-[A-Za-z0-9-]{10,}(/[A-Za-z0-9-]+)?\b'''
+keywords = ["xoxb-", "xoxp-", "xoxa-", "xoxo-", "xoxr-", "xoxs-"]
+
+[[rules]]
+id = "sendgrid-api-key"
+description = "SendGrid API Key"
+regex = '''\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b'''
+keywords = ["SG."]
+
+[[rules]]
+id = "twilio-api-key"
+description = "Twilio API Key"
+regex = '''\bSK[0-9a-fA-F]{32}\b'''
+keywords = ["SK"]
+
+[[rules]]
+id = "digitalocean-token"
+description = "DigitalOcean OAuth Token"
+regex = '''\bdoo_v1_[A-Za-z0-9]{64}\b'''
+keywords = ["doo_v1_"]
+
+[[rules]]
+id = "anthropic-api-key"
+description = "Anthropic API Key"
+regex = '''\bsk-ant-[A-Za-z0-9_-]{20,}\b'''
+keywords = ["sk-ant-"]
+
+# ── Global Allowlist ────────────────────────────────────────────────────────
+
+[allowlist]
+description = "Global allowlist for test fixtures, examples, and documentation"
+
+# File paths to completely ignore
+paths = [
+  '''(.*?)(test|spec|fixture|mock|stub|example|sample|template|demo)[s/]?''',
+  '''(.*?)/docs/''',
+  '''(.*?)/\.github/ISSUE_TEMPLATE/''',
+  '''(.*?)/vendor/''',
+  '''(.*?)/node_modules/''',
+  '''(.*?)/\.git/''',
+  '''.*\.lock$''',
+  '''.*\.sum$''',
+  '''package-lock\.json$''',
+  '''yarn\.lock$''',
+  '''pnpm-lock\.yaml$''',
+  '''Cargo\.lock$''',
+  '''go\.sum$''',
+  '''go\.mod$''',
+  '''.*\.min\.(js|css)$''',
+  '''.*\.snap$''',
+  '''.*\.svg$''',
+]
+
+# Regex patterns to allowlist (false positives)
+regexes = [
+  '''(?i)(example|sample|placeholder|dummy|fake|test|changeme|your[_-]key|xxx+)''',
+  '''\$\{[A-Z_]+\}''',
+  '''<[A-Z_]+>''',
+  '''REDACTED''',
+  '''[xX]{8,}''',
+  '''0{20,}''',
+  '''1{20,}''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+]
+
+# Commits to ignore (e.g., initial commit with test data)
+commits = []
+
+# Stop words that reduce false positives
+stopwords = [
+  "example",
+  "sample",
+  "test",
+  "placeholder",
+  "dummy",
+  "fake",
+  "changeme",
+  "your_",
+  "xxxx",
+]

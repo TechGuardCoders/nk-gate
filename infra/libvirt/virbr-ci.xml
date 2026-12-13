@@ -1,0 +1,28 @@
+<!--
+  virbr-ci.xml — Libvirt NAT network for CI runner VMs
+
+  - Forward mode: NAT (runner VM gets private IP, NATed through hypervisor)
+  - Bridge name: virbr-ci
+  - Subnet: 10.210.0.0/24, gateway 10.210.0.1
+  - No DHCP pool (static IP assignment via cloud-init)
+  - Host attack surface: zero (hypervisor blocks INPUT from virbr-ci)
+
+  Define with:
+    virsh net-define virbr-ci.xml
+    virsh net-start virbr-ci
+    virsh net-autostart virbr-ci
+-->
+<network>
+  <name>virbr-ci</name>
+  <forward mode='nat'>
+    <nat>
+      <port start='1024' end='65535'/>
+    </nat>
+  </forward>
+  <bridge name='virbr-ci' stp='on' delay='0'/>
+
+  <!-- No DHCP range — runner VMs use static IP via cloud-init -->
+  <ip address='10.210.0.1' netmask='255.255.255.0'>
+    <!-- Empty DHCP range: no dynamic allocation -->
+  </ip>
+</network>

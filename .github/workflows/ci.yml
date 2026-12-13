@@ -1,0 +1,232 @@
+# =============================================================================
+# ci.yml — Repository Self-Validation CI
+# =============================================================================
+# Validates this repo's own scripts, nftables rules, Compose configs,
+# YAML linting, and runs gitleaks secret scanning.
+# =============================================================================
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+# ============================================================================
+# JOB: shell-scripts
+# ============================================================================
+  shell-scripts:
+    name: 🐚 Shell Script Validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          SHELLCHECK_VERSION="0.10.0"
+          curl -sSfL \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            | tar -xJ --strip-components=1 -C /usr/local/bin \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+      - name: Syntax check (bash -n)
+        run: |
+          echo "▸ Checking all shell scripts for syntax errors"
+          FAIL=0
+          while IFS= read -r -d '' script; do
+            echo "  ▸ bash -n ${script}"
+            if ! bash -n "${script}" 2>&1; then
+              echo "    ❌ Syntax error in ${script}"
+              FAIL=1
+            fi
+          done < <(find . -name '*.sh' -not -path './.git/*' -print0)
+          exit $FAIL
+
+      - name: Shellcheck lint
+        run: |
+          echo "▸ Running shellcheck (severity: warning+)"
+          FAIL=0
+          while IFS= read -r -d '' script; do
+            echo "  ▸ shellcheck ${script}"
+            if ! shellcheck -S warning --format=tty "${script}" 2>&1; then
+              FAIL=1
+            fi
+          done < <(find . -name '*.sh' -not -path './.git/*' -print0)
+          if [ "$FAIL" -eq 1 ]; then
+            echo "❌ Shellcheck found issues"
+            exit 1
+          fi
+          echo "✅ All shell scripts pass shellcheck"
+
+# ============================================================================
+# JOB: nftables
+# ============================================================================
+  nftables:
+    name: 🔥 nftables Syntax Validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install nftables
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables
+
+      - name: Validate nftables rules
+        run: |
+          echo "▸ Checking nftables rule files"
+          FAIL=0
+          while IFS= read -r -d '' rulefile; do
+            echo "  ▸ Validating ${rulefile}"
+            # Create a temporary check: load rules in check mode (no side effects)
+            if ! sudo nft -c -f "${rulefile}" 2>&1; then
+              echo "    ❌ Invalid nftables syntax in ${rulefile}"
+              FAIL=1
+            else
+              echo "    ✅ Valid"
+            fi
+          done < <(find . \( -name '*.nft' -o -name '*.nftables' \) -not -path './.git/*' -print0)
+          if [ "$FAIL" -eq 1 ]; then
+            echo "❌ nftables validation failed"
+            exit 1
+          fi
+          echo "✅ All nftables rules are syntactically valid"
+
+# ============================================================================
+# JOB: compose-validation
+# ============================================================================
+  compose-validation:
+    name: 🐳 Compose Config Validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate compose files
+        run: |
+          echo "▸ Checking Docker Compose configurations"
+          FAIL=0
+          while IFS= read -r -d '' compose_file; do
+            echo "  ▸ docker compose -f ${compose_file} config -q"
+            if ! docker compose -f "${compose_file}" config -q 2>&1; then
+              echo "    ❌ Invalid compose config: ${compose_file}"
+              FAIL=1
+            else
+              echo "    ✅ Valid"
+            fi
+          done < <(find . \( -name 'docker-compose*.yml' -o -name 'docker-compose*.yaml' -o -name 'compose*.yml' -o -name 'compose*.yaml' \) -not -path './.git/*' -print0)
+          if [ "$FAIL" -eq 1 ]; then
+            echo "❌ Compose validation failed"
+            exit 1
+          fi
+          echo "✅ All compose files are valid"
+
+# ============================================================================
+# JOB: yaml-lint
+# ============================================================================
+  yaml-lint:
+    name: 📝 YAML Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install yamllint
+        run: pip install yamllint==1.37.1
+
+      - name: Run yamllint
+        run: |
+          echo "▸ yamllint (relaxed profile)"
+          yamllint -d "{extends: relaxed, rules: {line-length: {max: 200}, truthy: disable}}" \
+            . \
+            --format=parsable
+
+# ============================================================================
+# JOB: gitleaks
+# ============================================================================
+  gitleaks:
+    name: 🔐 Secret Scan (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          GITLEAKS_VERSION="8.24.3"
+          curl -sSfL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+
+      - name: Run gitleaks
+        run: |
+          EXTRA_ARGS=""
+          if [ -f ".gitleaks.toml" ]; then
+            EXTRA_ARGS="--config .gitleaks.toml"
+          fi
+          gitleaks detect \
+            --source . \
+            --no-banner \
+            --redact \
+            --exit-code 1 \
+            --verbose \
+            ${EXTRA_ARGS}
+
+# ============================================================================
+# JOB: workflow-security
+# ============================================================================
+  workflow-security:
+    name: 🛡️ Workflow Security Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run workflow security audit
+        run: |
+          if [ -f "scripts/check-workflow-security.py" ]; then
+            python3 scripts/check-workflow-security.py
+          else
+            echo "⚠️  scripts/check-workflow-security.py not found"
+          fi

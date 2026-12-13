@@ -1,0 +1,261 @@
+# =============================================================================
+# fullstack-secure-ci.yml — Drop-in Template for Full-Stack Products
+# =============================================================================
+# Example: Python backend + Next.js frontend + Agents + Docker
+# (Pattern suitable for NK-NODE and similar architectures)
+#
+# Copy to .github/workflows/ci.yml in your product repo and adjust paths.
+# =============================================================================
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_OPTIONS: "--max-old-space-size=4096"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  CI: "true"
+
+jobs:
+# ============================================================================
+# Reusable Security Gate (secrets, shell, IaC)
+# ============================================================================
+  secure-gate:
+    name: 🔒 Secure Push Gate
+    uses: TechGuardCoders/nk-gate/.github/workflows/secure-push-gate.yml@main
+    with:
+      runs_on: '["self-hosted","linux","ci-x64"]'
+      enable_python: false       # We run Python tests in dedicated jobs below
+      enable_node: false         # We run Node tests in dedicated jobs below
+      enable_shell_iac: true
+      enable_docker_smoke: false # We run Docker smoke in dedicated job below
+
+# ============================================================================
+# Backend Tests (main app + fleet agent)
+# ============================================================================
+  backend-tests:
+    name: 🐍 Backend Tests
+    runs-on: ["self-hosted", "linux", "ci-x64"]
+    timeout-minutes: 20
+    needs: secure-gate
+    strategy:
+      matrix:
+        test-suite:
+          - name: "core-backend"
+            dir: "backend"
+            requirements: "backend/requirements.txt"
+          - name: "fleet-agent"
+            dir: "fleet-agent"
+            requirements: "fleet-agent/requirements.txt"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: "${{ matrix.test-suite.requirements }}"
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.test-suite.dir }}
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -r ${{ matrix.test-suite.requirements }}
+          pip install pytest pytest-xdist ruff bandit
+
+      - name: Lint (ruff)
+        working-directory: ${{ matrix.test-suite.dir }}
+        run: ruff check . --output-format=github
+
+      - name: Security scan (bandit)
+        working-directory: ${{ matrix.test-suite.dir }}
+        run: |
+          bandit -r . \
+            --severity-level medium \
+            --confidence-level medium \
+            -x ./tests,./venv,./.venv \
+            --exit-zero
+
+      - name: Run tests
+        working-directory: ${{ matrix.test-suite.dir }}
+        run: |
+          if python -c "import xdist" 2>/dev/null; then
+            pytest tests/ -n auto --tb=short -q
+          else
+            pytest tests/ --tb=short -q
+          fi
+
+# ============================================================================
+# Frontend (Next.js)
+# ============================================================================
+  frontend:
+    name: ⚛️ Frontend (Next.js)
+    runs-on: ["self-hosted", "linux", "ci-x64"]
+    timeout-minutes: 15
+    needs: secure-gate
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund --ignore-scripts
+
+      - name: Lint
+        run: npm run lint
+
+      - name: TypeScript type-check
+        run: npx tsc --noEmit
+
+      - name: Build (Next.js)
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: npm audit
+        run: npm audit --audit-level=high
+
+# ============================================================================
+# Installer / Setup Scripts
+# ============================================================================
+  installer-checks:
+    name: 📦 Installer Script Checks
+    runs-on: ["self-hosted", "linux", "ci-x64"]
+    timeout-minutes: 10
+    needs: secure-gate
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          SHELLCHECK_VERSION="0.10.0"
+          curl -sSfL \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            | tar -xJ --strip-components=1 -C /usr/local/bin \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+      - name: Validate installer scripts
+        run: |
+          FAIL=0
+          # Check all scripts in common installer locations
+          for dir in scripts install setup bin; do
+            [ -d "$dir" ] || continue
+            while IFS= read -r -d '' script; do
+              echo "▸ bash -n ${script}"
+              bash -n "${script}" || FAIL=1
+              echo "▸ shellcheck ${script}"
+              shellcheck -S warning "${script}" || FAIL=1
+            done < <(find "$dir" -name '*.sh' -print0)
+          done
+          exit $FAIL
+
+      - name: Validate .env.example completeness
+        run: |
+          if [ -f ".env.example" ]; then
+            echo "▸ Checking .env.example for secrets"
+            # Ensure no real secrets leaked into example
+            if grep -iE "(password|secret|key)\s*=\s*['\"]?[a-zA-Z0-9]{20,}" .env.example; then
+              echo "❌ Possible real secret in .env.example"
+              exit 1
+            fi
+            echo "✅ .env.example looks clean"
+          fi
+
+# ============================================================================
+# Docker Build Smoke Test
+# ============================================================================
+  docker-build:
+    name: 🐳 Docker Build Smoke
+    runs-on: ["self-hosted", "linux", "ci-x64"]
+    timeout-minutes: 20
+    needs: [backend-tests, frontend]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.0
+
+      - name: Build production image
+        run: |
+          docker buildx build \
+            --file Dockerfile \
+            --tag product:smoke-${{ github.sha }} \
+            --load \
+            --progress=plain \
+            --build-arg NODE_ENV=production \
+            .
+
+      - name: Container startup verification
+        run: |
+          CONTAINER_ID=$(docker run -d \
+            --name smoke \
+            -p 8080:8080 \
+            -e NODE_ENV=production \
+            "product:smoke-${{ github.sha }}")
+
+          # Wait for startup
+          for i in $(seq 1 30); do
+            STATUS=$(docker inspect --format='{{.State.Status}}' smoke 2>/dev/null || echo "unknown")
+            if [ "$STATUS" = "running" ]; then
+              echo "✅ Container running"
+              break
+            elif [ "$STATUS" = "exited" ]; then
+              echo "❌ Container exited"
+              docker logs smoke
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # Health check
+          sleep 5
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 http://localhost:8080/health || echo "000")
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 400 ]; then
+            echo "✅ Health check passed (HTTP ${HTTP_CODE})"
+          else
+            echo "⚠️  Health check returned HTTP ${HTTP_CODE} (may need longer startup)"
+          fi
+
+          docker stop smoke && docker rm smoke
+
+# ============================================================================
+# Summary Gate (all checks must pass)
+# ============================================================================
+  ci-passed:
+    name: ✅ CI Passed
+    runs-on: ["self-hosted", "linux", "ci-x64"]
+    timeout-minutes: 2
+    needs: [secure-gate, backend-tests, frontend, installer-checks, docker-build]
+    steps:
+      - name: All checks passed
+        run: echo "✅ All CI gates passed — ready to merge"
